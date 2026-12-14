@@ -434,6 +434,7 @@ async def test_e2e_full_backup_then_incremental_backup(harness: IntegrationHarne
 
     full_job = await harness.run_full_cycle(full)
     assert full_job.status == JobStatusModel.DONE
+    await harness.defer_schedule(full["id"])
 
     inc_job = await harness.run_full_cycle(inc)
     assert inc_job.status == JobStatusModel.DONE
@@ -478,6 +479,7 @@ async def test_e2e_backup_chain_query_returns_ordered_chain(harness: Integration
         name=f"e2e-chain-inc-{uuid4()}",
     )
     await harness.run_full_cycle(full)
+    await harness.defer_schedule(full["id"])
     await harness.run_full_cycle(inc)
 
     resp = await harness.assert_status(
@@ -518,6 +520,7 @@ async def test_e2e_cascade_retention_deletes_incrementals_with_full(
     )
 
     await harness.run_full_cycle(full)
+    await harness.defer_schedule(full["id"])
     await harness.run_full_cycle(inc)
     backups_after_chain1 = list(harness.openstack.backups.values())
     assert any(not b.is_incremental for b in backups_after_chain1)

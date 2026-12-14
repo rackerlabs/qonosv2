@@ -36,7 +36,7 @@ The API manages schedules and jobs. The scheduler creates QUEUED jobs when their
 | Action type | Description |
 |-------------|-------------|
 | `server_snapshot` | Create a Glance image snapshot of a Nova server |
-| `swift_object_versioning` | Swift object versioning (`mode: snapshot` copies a container into an archive) |
+| `swift_object_versioning` | Swift object versioning (`operation`: `snapshot` copies into an archive; `prune` trims stored versions) |
 | `volume_backup_full` | Full Cinder backup of a block storage volume |
 | `volume_backup_incremental` | Incremental Cinder backup (requires an existing successful full backup) |
 | `database_backup` | Backup of an existing database instance |
@@ -130,7 +130,7 @@ Build the image locally:
 docker build -f Containerfile -t qonosv2:latest .
 ```
 
-Pushes to `main` publish images to `ghcr.io/rackerlabs/qonosv2` (see `.github/workflows/container-build-qonos.yaml`).
+Pushes to `main` run unit and integration tests; when both pass, the **Tests** workflow publishes to `ghcr.io/rackerlabs/qonosv2` (`build-and-push-image` in `.github/workflows/tests.yml`).
 
 ### Deployment
 
@@ -214,4 +214,4 @@ The worker periodically deletes expired terminal jobs (default TTL: 14 days) and
 
 ## CI
 
-Integration tests run on push/PR to `main` (see `.github/workflows/integration.yml`).
+On push/PR to `main`, `.github/workflows/tests.yml` runs `unit` and `integration` in parallel. On push to `main` only, `build-and-push-image` runs after both succeed.

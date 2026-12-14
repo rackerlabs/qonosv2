@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
+from openstack.exceptions import ForbiddenException, NotFoundException
+
 from api.app.auth.context import AuthContext
 from api.app.auth.keystone_client import KeystoneClient
 
@@ -15,6 +17,8 @@ TRUST_A = "33333333-3333-4333-8333-333333333333"
 TRUST_B = "55555555-5555-4555-8555-555555555555"
 SERVER_A = "44444444-4444-4444-8444-444444444444"
 VOLUME_A = "66666666-6666-4666-8666-666666666666"
+SWIFT_SOURCE = "swift-source"
+SWIFT_ARCHIVE = "swift-archive"
 
 TOKEN_MEMBER_A = "token-member-project-a"
 TOKEN_MEMBER_B = "token-member-project-b"
@@ -111,6 +115,29 @@ class SimulatedBackup:
     metadata: Dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class SimulatedSwiftContainer:
+    name: str
+    project_id: str
+    versions_location: str | None = None
+    versions_enabled: bool = False
+
+
+@dataclass
+class SimulatedSwiftObject:
+    data: bytes
+    metadata: Dict[str, str] = field(default_factory=dict)
+    last_modified: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass
+class SimulatedSwiftStoredVersion:
+    container: str
+    name: str
+    version_id: str
+    last_modified: datetime
+
+
 class OpenStackSimulator:
     def __init__(self) -> None:
         self.servers: Dict[str, SimulatedServer] = {}
@@ -125,6 +152,14 @@ class OpenStackSimulator:
         self.deleted_image_ids: List[str] = []
         self.deleted_backup_ids: List[str] = []
         self.connection_calls: List[tuple[str, str | None]] = []
+        self.swift_containers: Dict[str, SimulatedSwiftContainer] = {}
+        self.swift_objects: Dict[tuple[str, str], SimulatedSwiftObject] = {}
+        self.swift_stored_versions: List[SimulatedSwiftStoredVersion] = []
+        self.swift_forbidden_containers: set[str] = set()
+        self.swift_create_container_quota_error: bool = False
+        self.swift_prune_delete_quota_error: bool = False
+        self.deleted_swift_objects: List[tuple[str, str]] = []
+        self.deleted_swift_version_ids: List[tuple[str, str, str]] = []
 
     def reset(self) -> None:
         self.servers.clear()
@@ -139,6 +174,108 @@ class OpenStackSimulator:
         self.deleted_backup_ids.clear()
         self.connection_calls.clear()
         self._poll_counts = {}
+        self.swift_containers.clear()
+        self.swift_objects.clear()
+        self.swift_stored_versions.clear()
+        self.swift_forbidden_containers.clear()
+        self.swift_create_container_quota_error = False
+        self.swift_prune_delete_quota_error = False
+        self.deleted_swift_objects.clear()
+        self.deleted_swift_version_ids.clear()
+
+    def add_swift_container(
+        self,
+        name: str,
+        *,
+        project_id: str = PROJECT_A,
+    ) -> SimulatedSwiftContainer:
+        container = SimulatedSwiftContainer(name=name, project_id=project_id)
+        self.swift_containers[name] = container
+        return container
+
+    def enable_swift_versioning(
+        self,
+        container_name: str,
+        *,
+        versions_container: str | None = None,
+    ) -> str:
+        container = self.swift_containers.get(container_name)
+        if container is None:
+            raise ValueError(f"swift container not found: {container_name}")
+        versions_name = versions_container or f"{container_name}_versions"
+        if versions_name not in self.swift_containers:
+            self.add_swift_container(versions_name, project_id=container.project_id)
+        container.versions_location = versions_name
+        container.versions_enabled = False
+        return versions_name
+
+    def enable_swift_x_versions_enabled(self, container_name: str) -> None:
+        container = self.swift_containers.get(container_name)
+        if container is None:
+            raise ValueError(f"swift container not found: {container_name}")
+        container.versions_enabled = True
+        container.versions_location = None
+
+    def backdate_swift_snapshot_manifest(
+        self,
+        container_name: str,
+        manifest_object_name: str,
+        *,
+        age_days: int,
+    ) -> None:
+        key = (container_name, manifest_object_name)
+        payload = self.swift_objects.get(key)
+        if payload is None:
+            raise KeyError(f"swift object not found: {container_name}/{manifest_object_name}")
+        created_at = datetime.now(timezone.utc) - timedelta(days=age_days)
+        payload.last_modified = created_at
+        payload.metadata["qonos_created_at"] = created_at.isoformat()
+
+    def put_swift_object(
+        self,
+        container_name: str,
+        object_name: str,
+        *,
+        data: bytes = b"payload",
+        metadata: Dict[str, str] | None = None,
+    ) -> None:
+        if container_name not in self.swift_containers:
+            self.add_swift_container(container_name)
+        self.swift_objects[(container_name, object_name)] = SimulatedSwiftObject(
+            data=data,
+            metadata=dict(metadata or {}),
+            last_modified=datetime.now(timezone.utc),
+        )
+
+    def seed_swift_historical_versions(
+        self,
+        *,
+        versions_container: str,
+        object_name: str,
+        count: int,
+        ages_days: Optional[List[int]] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        for idx in range(count):
+            version_id = f"v{idx + 1}"
+            age = ages_days[idx] if ages_days and idx < len(ages_days) else idx + 1
+            self.swift_stored_versions.append(
+                SimulatedSwiftStoredVersion(
+                    container=versions_container,
+                    name=object_name,
+                    version_id=version_id,
+                    last_modified=now - timedelta(days=age),
+                )
+            )
+
+    def swift_stored_versions_for_object(
+        self, versions_container: str, object_name: str
+    ) -> None:
+        return [
+            v
+            for v in self.swift_stored_versions
+            if v.container == versions_container and v.name == object_name
+        ]
 
     def add_server(
         self,
@@ -290,6 +427,156 @@ class _SimulatedImageAPI:
         self._sim.deleted_image_ids.append(image_id)
 
 
+class _SimulatedObjectStore:
+    def __init__(self, simulator: OpenStackSimulator, project_id: str) -> None:
+        self._sim = simulator
+        self._project_id = project_id
+
+    def _container_for(self, name: str) -> SimulatedSwiftContainer:
+        if name in self._sim.swift_forbidden_containers:
+            raise ForbiddenException("forbidden")
+        container = self._sim.swift_containers.get(name)
+        if container is None or container.project_id != self._project_id:
+            raise NotFoundException("container not found")
+        return container
+
+    def get_container(self, name: str):
+        container = self._container_for(name)
+        metadata: dict[str, str] = {}
+        if container.versions_enabled:
+            metadata["x-versions-enabled"] = "true"
+        if container.versions_location:
+            metadata["x-versions-location"] = container.versions_location
+        last_headers: dict[str, str] = {}
+        if container.versions_enabled:
+            last_headers["x-versions-enabled"] = "true"
+        return SimpleNamespace(
+            name=container.name,
+            versions_location=container.versions_location,
+            versions_enabled=container.versions_enabled,
+            metadata=metadata,
+            _last_headers=last_headers,
+        )
+
+    def get_container_metadata(self, name: str):
+        return self.get_container(name)
+
+    def create_container(self, *, name: str):
+        if self._sim.swift_create_container_quota_error:
+            raise RuntimeError("507 Insufficient Storage: quota exceeded")
+        self._sim.add_swift_container(name, project_id=self._project_id)
+
+    def objects(self, container_name: str, **query):
+        container = self._container_for(container_name)
+        prefix = query.get("prefix")
+        raw_versions = query.get("versions")
+        versions_listing = raw_versions is True or raw_versions == 1 or str(
+            raw_versions
+        ).lower() in ("true", "1", "yes")
+
+        if versions_listing:
+            for row in self._sim.swift_stored_versions:
+                if row.container != container_name:
+                    continue
+                if prefix and not row.name.startswith(prefix):
+                    continue
+                yield SimpleNamespace(
+                    name=row.name,
+                    last_modified=row.last_modified,
+                    version_id=row.version_id,
+                )
+            return
+
+        for (container_key, object_name), payload in self._sim.swift_objects.items():
+            if container_key != container_name:
+                continue
+            if prefix and not object_name.startswith(prefix):
+                continue
+            yield SimpleNamespace(
+                name=object_name,
+                last_modified=payload.last_modified,
+            )
+        if not container.versions_enabled:
+            for row in self._sim.swift_stored_versions:
+                if row.container != container_name:
+                    continue
+                if prefix and not row.name.startswith(prefix):
+                    continue
+                yield SimpleNamespace(
+                    name=row.name,
+                    last_modified=row.last_modified,
+                    version_id=row.version_id,
+                )
+
+    def get_object_metadata(self, name: str, *, container: str):
+        key = (container, name)
+        if key not in self._sim.swift_objects:
+            raise NotFoundException("object not found")
+        metadata = self._sim.swift_objects[key].metadata
+        return {"metadata": dict(metadata)}
+
+    def copy_object(
+        self,
+        source_name: str,
+        *,
+        container: str,
+        dest_container: str,
+        dest_name: str,
+        metadata: dict[str, str] | None = None,
+    ):
+        source_key = (container, source_name)
+        if source_key not in self._sim.swift_objects:
+            raise NotFoundException("source object not found")
+        payload = self._sim.swift_objects[source_key]
+        self._sim.swift_objects[(dest_container, dest_name)] = SimulatedSwiftObject(
+            data=bytes(payload.data),
+            metadata=dict(metadata or {}),
+            last_modified=datetime.now(timezone.utc),
+        )
+
+    def download_object(self, name: str, *, container: str):
+        key = (container, name)
+        if key not in self._sim.swift_objects:
+            raise NotFoundException("object not found")
+        return self._sim.swift_objects[key].data
+
+    def upload_object(
+        self,
+        *,
+        container: str,
+        name: str,
+        data: bytes,
+        metadata: dict[str, str] | None = None,
+    ):
+        if container not in self._sim.swift_containers:
+            self.create_container(name=container)
+        self._sim.swift_objects[(container, name)] = SimulatedSwiftObject(
+            data=data,
+            metadata=dict(metadata or {}),
+            last_modified=datetime.now(timezone.utc),
+        )
+
+    def delete_object(self, name: str, *, container: str, version_id: str | None = None):
+        if version_id is not None:
+            self.delete_object_version(name, container=container, version_id=version_id)
+            return
+        key = (container, name)
+        if key not in self._sim.swift_objects:
+            raise NotFoundException("object not found")
+        del self._sim.swift_objects[key]
+        self._sim.deleted_swift_objects.append((container, name))
+
+    def delete_object_version(self, name: str, *, container: str, version_id: str):
+        if self._sim.swift_prune_delete_quota_error:
+            raise RuntimeError("507 Insufficient Storage: quota exceeded")
+        for index, row in enumerate(self._sim.swift_stored_versions):
+            if row.container == container and row.name == name and row.version_id == version_id:
+                del self._sim.swift_stored_versions[index]
+                self._sim.deleted_swift_version_ids.append((container, name, version_id))
+                return
+        raise NotFoundException("version not found")
+
+
 class _SimulatedConnection:
     def __init__(
         self, simulator: OpenStackSimulator, *, project_id: str, trust_id: str | None
@@ -297,6 +584,7 @@ class _SimulatedConnection:
         self.compute = _SimulatedCompute(simulator, project_id)
         self.image = _SimulatedImageAPI(simulator, project_id)
         self.block_storage = _SimulatedBlockStorage(simulator, project_id)
+        self.object_store = _SimulatedObjectStore(simulator, project_id)
 
     def __getattr__(self, name: str) -> Any:
         raise AttributeError(name)

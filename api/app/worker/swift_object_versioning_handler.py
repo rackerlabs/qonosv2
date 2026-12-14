@@ -11,13 +11,16 @@ from db.src.models import Job as JobModel
 from .handlers import ActionHandler
 from .swift_common import (
     MANIFEST_OBJECT_NAME,
-    VERSIONING_MODE_SNAPSHOT,
+    OPERATION_PRUNE,
+    OPERATION_SNAPSHOT,
     delete_snapshot_tree_best_effort,
     extract_object_metadata,
     get_container_or_raise,
     list_container_objects,
     map_swift_exception,
-    normalize_versioning_mode,
+    parse_prune_thresholds,
+    prune_container_object_versions,
+    resolve_versioning_operation,
     qonos_object_metadata,
     snapshot_manifest_name,
     snapshot_root,
@@ -27,28 +30,31 @@ logger = logging.getLogger("qonos.worker.swift_object_versioning")
 
 
 class SwiftObjectVersioningActionHandler(ActionHandler):
-    """Swift object versioning (snapshot mode: copy container into archive)."""
+    """Swift object versioning via the OpenStack SDK."""
 
     def validate_parameters(self, parameters: Mapping[str, Any]) -> None:
         if not isinstance(parameters, dict):
             raise ValueError("action_parameters must be an object")
 
-        normalize_versioning_mode(parameters.get("mode"))
+        operation = resolve_versioning_operation(parameters)
 
         container = parameters.get("container")
         if not isinstance(container, str) or not container.strip():
             raise ValueError("action_parameters.container must be a non-empty string")
 
-        target_container = parameters.get("target_container")
-        if not isinstance(target_container, str) or not target_container.strip():
-            raise ValueError("action_parameters.target_container must be a non-empty string")
+        if operation == OPERATION_SNAPSHOT:
+            target_container = parameters.get("target_container")
+            if not isinstance(target_container, str) or not target_container.strip():
+                raise ValueError("action_parameters.target_container must be a non-empty string")
 
-        object_prefix = parameters.get("object_prefix")
-        if object_prefix is not None and not isinstance(object_prefix, str):
-            raise ValueError("action_parameters.object_prefix must be a string")
+            object_prefix = parameters.get("object_prefix")
+            if object_prefix is not None and not isinstance(object_prefix, str):
+                raise ValueError("action_parameters.object_prefix must be a string")
 
-        if container.strip() == target_container.strip():
-            raise ValueError("action_parameters.container and target_container must differ")
+            if container.strip() == target_container.strip():
+                raise ValueError("action_parameters.container and target_container must differ")
+        else:
+            parse_prune_thresholds(parameters)
 
     async def execute(self, job: JobModel) -> Any:
         return await asyncio.to_thread(self._execute_sync, job)
@@ -61,15 +67,24 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
                 "Missing delegated trust context for swift_object_versioning job execution."
             )
 
-        normalize_versioning_mode(params.get("mode"))
-
+        operation = resolve_versioning_operation(params)
         container = str(params["container"]).strip()
+
+        conn = build_openstack_connection(project_id=job.project_id, trust_id=trust_id)
+        if operation == OPERATION_PRUNE:
+            max_versions, max_age_days = parse_prune_thresholds(params)
+            stats = prune_container_object_versions(
+                conn.object_store,
+                container,
+                max_versions=max_versions,
+                max_age_days=max_age_days,
+            )
+            return {"operation": OPERATION_PRUNE, "container": container, **stats}
+
         target_container = str(params["target_container"]).strip()
         object_prefix = (
             str(params["object_prefix"]).strip() if params.get("object_prefix") else None
         )
-
-        conn = build_openstack_connection(project_id=job.project_id, trust_id=trust_id)
         return self._snapshot_container(
             object_store=conn.object_store,
             job=job,
@@ -115,11 +130,6 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
             )
             return existing_manifest
 
-        metadata_extra_base = {
-            "qonos_versioning_mode": VERSIONING_MODE_SNAPSHOT,
-            "qonos_snapshot_root": root,
-            "qonos_source_container": source_container,
-        }
         copied = 0
         copy_failed = 0
         for obj in list_container_objects(
@@ -138,13 +148,6 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
                     source_name=name,
                     target_container=target_container,
                     target_name=destination,
-                    metadata=qonos_object_metadata(
-                        job_id=job.id,
-                        schedule_id=job.schedule_id,
-                        project_id=job.project_id,
-                        action_type=job.action_type,
-                        extra={**metadata_extra_base, "qonos_source_object": name},
-                    ),
                 )
                 copied += 1
             except Exception as exc:
@@ -174,7 +177,7 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
             project_id=job.project_id,
             action_type=job.action_type,
             extra={
-                **metadata_extra_base,
+                "qonos_snapshot_root": root,
                 "qonos_objects_copied": str(copied),
                 "qonos_created_at": created_at,
             },
@@ -195,7 +198,7 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
             raise map_swift_exception(exc, context="writing snapshot manifest") from exc
 
         return {
-            "mode": VERSIONING_MODE_SNAPSHOT,
+            "operation": OPERATION_SNAPSHOT,
             "container": source_container,
             "target_container": target_container,
             "snapshot_root": root,
@@ -212,7 +215,6 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
         source_name: str,
         target_container: str,
         target_name: str,
-        metadata: dict[str, str],
     ) -> None:
         try:
             object_store.copy_object(
@@ -220,7 +222,6 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
                 container=source_container,
                 dest_container=target_container,
                 dest_name=target_name,
-                metadata=metadata,
             )
             return
         except Exception as exc:
@@ -239,7 +240,6 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
             container=target_container,
             name=target_name,
             data=data,
-            metadata=metadata,
         )
 
     def _find_existing_manifest(
@@ -258,7 +258,7 @@ class SwiftObjectVersioningActionHandler(ActionHandler):
         if props.get("qonos_job_id") != job_id:
             return None
         return {
-            "mode": VERSIONING_MODE_SNAPSHOT,
+            "operation": OPERATION_SNAPSHOT,
             "target_container": target_container,
             "manifest_object": manifest_name,
             "snapshot_root": props.get("qonos_snapshot_root"),

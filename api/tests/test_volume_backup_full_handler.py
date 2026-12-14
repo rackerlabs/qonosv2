@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -193,10 +192,10 @@ async def test_volume_backup_full_create_backup_timeout(
     handler = VolumeBackupFullActionHandler()
     block = _FakeBlockStorage(volume_exists=True)
 
-    hang_forever = threading.Event()
-
     def _hang(**attrs):
-        hang_forever.wait()
+        # Block past CREATE_BACKUP_TIMEOUT_SECONDS, then return so the thread
+        # pool worker is not left running and blocking pytest process exit.
+        time.sleep(0.5)
         return None
 
     block.create_backup = _hang  # type: ignore[method-assign]
