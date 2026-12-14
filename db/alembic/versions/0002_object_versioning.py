@@ -1,4 +1,4 @@
-"""Add swift_object_versioning action type."""
+"""Seed swift_object_versioning action type."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from sqlalchemy import text
 revision = "0002_swift_object_versioning"
 down_revision = "0001_init"
 
-_SQL_PATH = Path(__file__).resolve().parents[2] / "migrations" / "0002_swift_object_versioning.sql"
+_SQL_PATH = Path(__file__).resolve().parents[2] / "migrations" / "0002_object_versioning.sql"
 
 
 def _run_sql_file(path: Path) -> None:

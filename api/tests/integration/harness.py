@@ -266,6 +266,87 @@ class IntegrationHarness:
         assert resp.status_code == 201, resp.text
         return resp.json()
 
+    def swift_schedule_body(
+        self,
+        *,
+        execution_profile_id: str,
+        operation: str,
+        container: str,
+        cron_expression: str = "* * * * *",
+        target_container: str | None = None,
+        object_prefix: str | None = None,
+        max_versions: int | None = None,
+        max_age_days: int | None = None,
+        retention_policy: Optional[Dict[str, Any]] = None,
+        name: str | None = None,
+    ) -> Dict[str, Any]:
+        action_parameters: Dict[str, Any] = {"container": container, "operation": operation}
+        for key, value in (
+            ("target_container", target_container),
+            ("object_prefix", object_prefix),
+            ("max_versions", max_versions),
+            ("max_age_days", max_age_days),
+        ):
+            if value is not None:
+                action_parameters[key] = value
+
+        body: Dict[str, Any] = {
+            "name": name or f"swift-{operation}-{uuid4()}",
+            "description": "integration test schedule",
+            "action_type": "swift_object_versioning",
+            "cron_expression": cron_expression,
+            "action_parameters": action_parameters,
+            "execution_profile_id": execution_profile_id,
+            "enabled": True,
+        }
+        if retention_policy is not None:
+            body["retention_policy"] = retention_policy
+        return body
+
+    async def create_swift_schedule(
+        self,
+        *,
+        execution_profile_id: str,
+        operation: str,
+        container: str,
+        cron_expression: str = "* * * * *",
+        target_container: str | None = None,
+        object_prefix: str | None = None,
+        max_versions: int | None = None,
+        max_age_days: int | None = None,
+        retention_policy: Optional[Dict[str, Any]] = None,
+        name: str | None = None,
+        token: str | None = None,
+    ) -> Dict[str, Any]:
+        resp = await self.request(
+            "POST",
+            "/v2/schedules",
+            token=token,
+            json=self.swift_schedule_body(
+                execution_profile_id=execution_profile_id,
+                operation=operation,
+                container=container,
+                cron_expression=cron_expression,
+                target_container=target_container,
+                object_prefix=object_prefix,
+                max_versions=max_versions,
+                max_age_days=max_age_days,
+                retention_policy=retention_policy,
+                name=name,
+            ),
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def run_another_full_cycle(self, schedule_id: str) -> JobModel:
+        await self.make_schedule_due(schedule_id)
+        await self.run_scheduler_once()
+        jobs = await self.list_jobs_for_schedule(schedule_id)
+        assert len(jobs) >= 2, "scheduler did not create a second job"
+        job = await self.run_worker_until_job_terminal(jobs[-1].id)
+        assert job.status == JobStatusModel.DONE, job.error_message
+        return job
+
     async def create_job(
         self,
         schedule_id: str,

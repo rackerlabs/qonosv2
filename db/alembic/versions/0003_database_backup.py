@@ -1,4 +1,4 @@
-"""Add database_backup action type."""
+"""Seed database_backup action type."""
 
 from __future__ import annotations
 

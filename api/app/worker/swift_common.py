@@ -1,24 +1,62 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping
 
 from openstack.exceptions import ForbiddenException, NotFoundException
 
+logger = logging.getLogger("qonos.worker.swift_object_versioning")
+
 MANIFEST_OBJECT_NAME = "__qonos_snapshot_manifest__"
 SNAPSHOT_ROOT_PREFIX = ".qonos/snapshots"
-VERSIONING_MODE_SNAPSHOT = "snapshot"
+OPERATION_SNAPSHOT = "snapshot"
+OPERATION_PRUNE = "prune"
+_SUPPORTED_OPERATIONS = frozenset({OPERATION_SNAPSHOT, OPERATION_PRUNE})
+_POSITIVE_INT_ERR = "must be a positive integer"
 
 
-def normalize_versioning_mode(value: Any) -> str:
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return VERSIONING_MODE_SNAPSHOT
+def _parse_operation_value(value: Any, *, field: str) -> str:
     if not isinstance(value, str):
-        raise ValueError("action_parameters.mode must be a string")
-    mode = value.strip().lower()
-    if mode != VERSIONING_MODE_SNAPSHOT:
-        raise ValueError("action_parameters.mode must be 'snapshot'")
-    return mode
+        raise ValueError(f"action_parameters.{field} must be a string")
+    operation = value.strip().lower()
+    if operation not in _SUPPORTED_OPERATIONS:
+        allowed = ", ".join(sorted(_SUPPORTED_OPERATIONS))
+        raise ValueError(f"action_parameters.{field} must be one of: {allowed}")
+    return operation
+
+
+def _positive_int_param(value: Any, *, field: str) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"action_parameters.{field} {_POSITIVE_INT_ERR}")
+    return value
+
+
+def parse_prune_thresholds(parameters: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    max_versions = _positive_int_param(parameters.get("max_versions"), field="max_versions")
+    max_age_days = _positive_int_param(parameters.get("max_age_days"), field="max_age_days")
+    if max_versions is None and max_age_days is None:
+        raise ValueError(
+            "prune requires action_parameters.max_versions and/or action_parameters.max_age_days"
+        )
+    return max_versions, max_age_days
+
+
+def resolve_versioning_operation(parameters: Mapping[str, Any]) -> str:
+    if "mode" in parameters:
+        raise ValueError(
+            "action_parameters.mode is not supported; use action_parameters.operation"
+        )
+    raw = parameters.get("operation")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise ValueError(
+            "action_parameters.operation is required ('snapshot' or 'prune')"
+        )
+    return _parse_operation_value(raw, field="operation")
 
 
 class SwiftOperationError(Exception):
@@ -144,3 +182,149 @@ def list_container_objects(
         return list(object_store.objects(container_name, **query))
     except Exception as exc:
         raise map_swift_exception(exc, context=f"listing objects in '{container_name}'") from exc
+
+
+def versions_location_from_container(container: Any) -> str | None:
+    value = getattr(container, "versions_location", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    metadata = getattr(container, "metadata", None)
+    if isinstance(metadata, dict):
+        for key in ("versions-location", "x-versions-location"):
+            loc = metadata.get(key)
+            if isinstance(loc, str) and loc.strip():
+                return loc.strip()
+    return None
+
+
+def require_versioning_enabled(object_store: Any, container_name: str) -> str:
+    container = get_container_or_raise(object_store, container_name)
+    versions_location = versions_location_from_container(container)
+    if not versions_location:
+        raise ValueError(f"versioning is not enabled on container '{container_name}'")
+    get_container_or_raise(object_store, versions_location)
+    return versions_location
+
+
+@dataclass(frozen=True)
+class StoredObjectVersion:
+    name: str
+    last_modified: datetime
+    container: str
+    version_id: str | None = None
+
+    def key(self) -> tuple[str, str, str | None]:
+        return (self.container, self.name, self.version_id)
+
+
+def prune_candidates_for_object_versions(
+    versions: list[StoredObjectVersion],
+    *,
+    max_versions: int | None,
+    max_age_days: int | None,
+    now: datetime,
+) -> list[StoredObjectVersion]:
+    if not versions:
+        return []
+    newest_first = sorted(versions, key=lambda item: item.last_modified, reverse=True)
+    to_delete: dict[tuple[str, str, str | None], StoredObjectVersion] = {}
+
+    if max_versions is not None:
+        keep_historical = max(max_versions - 1, 0)
+        for entry in newest_first[keep_historical:]:
+            to_delete[entry.key()] = entry
+
+    if max_age_days is not None:
+        cutoff = now - timedelta(days=max_age_days)
+        for entry in newest_first:
+            if entry.last_modified < cutoff:
+                to_delete[entry.key()] = entry
+
+    return list(to_delete.values())
+
+
+def list_stored_object_versions(object_store: Any, versions_container: str) -> list[StoredObjectVersion]:
+    entries: list[StoredObjectVersion] = []
+    for obj in list_container_objects(object_store, versions_container):
+        name = str(getattr(obj, "name", "") or "")
+        if not name or name.endswith("/"):
+            continue
+        last_modified = parse_timestamp(getattr(obj, "last_modified", None))
+        if last_modified is None:
+            continue
+        version_id = getattr(obj, "version_id", None)
+        version_id_str = str(version_id).strip() if version_id is not None and str(version_id).strip() else None
+        entries.append(
+            StoredObjectVersion(
+                name=name,
+                last_modified=last_modified,
+                container=versions_container,
+                version_id=version_id_str,
+            )
+        )
+    return entries
+
+
+def delete_stored_object_version(object_store: Any, version: StoredObjectVersion) -> None:
+    delete_version = getattr(object_store, "delete_object_version", None)
+    if version.version_id and callable(delete_version):
+        delete_version(version.name, container=version.container, version_id=version.version_id)
+        return
+    try:
+        object_store.delete_object(
+            version.name, container=version.container, version_id=version.version_id
+        )
+    except TypeError:
+        object_store.delete_object(version.name, container=version.container)
+
+
+def prune_container_object_versions(
+    object_store: Any,
+    container_name: str,
+    *,
+    max_versions: int | None,
+    max_age_days: int | None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    versions_location = require_versioning_enabled(object_store, container_name)
+    stored_versions = list_stored_object_versions(object_store, versions_location)
+    now_utc = now or datetime.now(timezone.utc)
+
+    by_name: dict[str, list[StoredObjectVersion]] = defaultdict(list)
+    for entry in stored_versions:
+        by_name[entry.name].append(entry)
+
+    candidates: list[StoredObjectVersion] = []
+    for group in by_name.values():
+        candidates.extend(
+            prune_candidates_for_object_versions(
+                group,
+                max_versions=max_versions,
+                max_age_days=max_age_days,
+                now=now_utc,
+            )
+        )
+
+    deleted = 0
+    delete_failed = 0
+    for version in candidates:
+        try:
+            delete_stored_object_version(object_store, version)
+            deleted += 1
+        except Exception as exc:
+            delete_failed += 1
+            mapped = map_swift_exception(exc, context=f"deleting version '{version.name}'")
+            logger.warning(
+                "swift prune decision=delete_version_failed container=%s object=%s error=%s",
+                version.container,
+                version.name,
+                str(mapped),
+            )
+
+    return {
+        "scanned_objects": len(by_name),
+        "scanned_versions": len(stored_versions),
+        "delete_candidates": len(candidates),
+        "deleted": deleted,
+        "delete_failed": delete_failed,
+    }

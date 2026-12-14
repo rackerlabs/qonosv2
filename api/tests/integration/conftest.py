@@ -23,6 +23,7 @@ from api.app.db import close_db_engine
 from api.app.main import create_app
 from api.app.worker import retention
 from api.app.worker import server_snapshot_handler
+from api.app.worker import swift_object_versioning_handler
 from api.app.worker import volume_backup_common
 from db.src.models import ActionType as ActionTypeModel, Base
 
@@ -154,10 +155,12 @@ async def _seed_action_types(session: AsyncSession) -> None:
                     "type": "object",
                     "properties": {
                         "container": {"type": "string"},
+                        "operation": {"type": "string", "enum": ["snapshot", "prune"]},
                         "target_container": {"type": "string"},
-                        "mode": {"type": "string", "enum": ["snapshot"]},
+                        "max_versions": {"type": "integer"},
+                        "max_age_days": {"type": "integer"},
                     },
-                    "required": ["container", "target_container"],
+                    "required": ["container", "operation"],
                     "additionalProperties": True,
                 },
                 enabled=True,
@@ -198,6 +201,9 @@ async def integration_env(
     monkeypatch.setattr(server_snapshot_handler, "build_openstack_connection", _fake_connection)
     monkeypatch.setattr(retention, "_build_connection", _fake_connection)
     monkeypatch.setattr(volume_backup_common, "build_openstack_connection", _fake_connection)
+    monkeypatch.setattr(
+        swift_object_versioning_handler, "build_openstack_connection", _fake_connection
+    )
     monkeypatch.setattr(routes_volumes, "build_openstack_connection", _fake_connection)
 
     engine = create_async_engine(db_url)

@@ -1,4 +1,5 @@
--- Seed database_backup action type (Trove instance backup)
+-- database_backup (Trove instance backup) action type
+
 INSERT IGNORE INTO action_types (action_type, name, description, action_parameters_schema, enabled)
 VALUES (
   'database_backup',
